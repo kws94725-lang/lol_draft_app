@@ -1,6 +1,10 @@
-# -*- coding: utf-8 -*-
+# We'll write the updated Streamlit app incorporating the requested fixes.
+# Path: /mnt/data/app_updated.py
+
+updated_code = r'''# -*- coding: utf-8 -*-
 import streamlit as st
 import pandas as pd
+import random  # CHANGED: for true random nomination order
 
 # =========================
 # 기본 설정
@@ -10,7 +14,7 @@ DEFAULT_MIN_BID = 1
 DEFAULT_BID_STEP = 1
 DEFAULT_SNAKE = True
 
-DEFAULT_ROLES_TEXT = "Top, Jungle, Mid, ADC, Support"  # NEW: 기본 역할 문자열
+DEFAULT_ROLES_TEXT = "Top, Jungle, Mid, ADC, Support"  # 기본 역할 문자열
 
 ROLE_ALIASES = {
     "top": "Top", "탑": "Top",
@@ -27,7 +31,7 @@ TIER_POINTS = {
 # =========================
 # 유틸/로직
 # =========================
-def build_roles_list(text_csv: str):  # NEW: 콤마 입력을 역할 리스트로
+def build_roles_list(text_csv: str):
     roles = []
     for raw in [x.strip() for x in (text_csv or "").split(",") if x.strip()]:
         key = raw.lower().replace(" ","")
@@ -44,14 +48,13 @@ def normalize_role(s: str) -> str:
     return s.strip().title()
 
 def role_index(role: str):
-    # NEW: 고정 ROLES 대신 세션의 동적 역할 사용
     roles = st.session_state.ROLES
     r = normalize_role(role)
     return roles.index(r) if r in roles else None
 
 def assign_to_team(team: dict, player: dict) -> bool:
     """주포→부포→빈 슬롯 순으로 배치"""
-    roles = st.session_state.ROLES  # NEW
+    roles = st.session_state.ROLES
     name = player["Name"]
     pri = normalize_role(player["Primary"])
     sec = normalize_role(player["Secondary"])
@@ -76,7 +79,7 @@ def assign_to_team_specific(team: dict, player: dict, role_name: str) -> bool:
     return True
 
 def team_power(team: dict) -> float:
-    roles = st.session_state.ROLES  # NEW
+    roles = st.session_state.ROLES
     power = 0.0
     for i, nm in enumerate(team["slots"]):
         if nm is None: continue
@@ -104,8 +107,8 @@ def init_state_from_df(df: pd.DataFrame):
     df["Primary"] = df["Primary"].map(normalize_role)
     df["Secondary"] = df["Secondary"].map(normalize_role)
 
-    team_count = st.session_state.TEAM_COUNT            # NEW
-    roles = st.session_state.ROLES                      # NEW
+    team_count = st.session_state.TEAM_COUNT
+    roles = st.session_state.ROLES
 
     # 캡틴/비캡틴 분리
     caps_df = df[df["IsCaptain"].astype(str).str.upper().eq("TRUE")].copy()
@@ -136,8 +139,12 @@ def init_state_from_df(df: pd.DataFrame):
         assign_to_team(t, c)
         teams.append(t)
 
+    # 세션 상태 초기화
     st.session_state.teams = teams
-    st.session_state.remaining = others
+    st.session_state.remaining = others               # pool
+    st.session_state.unsold = []                      # CHANGED: 유찰 목록
+    st.session_state.phase = "main"                   # CHANGED: 본 경매 / 유찰 재경매 구분
+
     st.session_state.nom_idx = 0
     st.session_state.direction = 1
     st.session_state.high_team = None
@@ -151,30 +158,50 @@ def init_state_from_df(df: pd.DataFrame):
     # 각 팀의 “배치 역할 선택” 초기값
     st.session_state.assign_role = {i: "AUTO" for i in range(len(teams))}
 
-def pick_auto(nom_team, pool):
-    if not pool: return None
-    roles = st.session_state.ROLES  # NEW
-    need_roles = [roles[i] for i,v in enumerate(nom_team["slots"]) if v is None]
-    def score(p):
-        s = p["TierPts"]*10
-        if p["Primary"] in need_roles: s += 3
-        if p["Secondary"] in need_roles: s += 1
-        return (-s, p["Name"])
-    return sorted(pool, key=score)[0]
+def _advance_nom_turn():
+    """지명자 인덱스 1칸 이동 (스네이크/일반 순서 반영)"""
+    n = len(st.session_state.teams)
+    if st.session_state.SNAKE:
+        if (st.session_state.direction==1 and st.session_state.nom_idx==n-1) or (st.session_state.direction==-1 and st.session_state.nom_idx==0):
+            st.session_state.direction *= -1
+        st.session_state.nom_idx += st.session_state.direction
+    else:
+        st.session_state.nom_idx = (st.session_state.nom_idx + 1) % n
+
+def _maybe_switch_to_unsold_phase():
+    """본 경매 pool이 비면 유찰 재경매로 전환"""
+    if not st.session_state.remaining and st.session_state.phase == "main" and st.session_state.unsold:
+        st.session_state.phase = "unsold"
+        st.session_state.remaining = st.session_state.unsold
+        st.session_state.unsold = []
 
 def next_nomination():
     teams = st.session_state.teams
-    pool = st.session_state.remaining
     n = len(teams)
-    if team_need(teams[st.session_state.nom_idx]) == 0:
-        if st.session_state.SNAKE:
-            if (st.session_state.direction==1 and st.session_state.nom_idx==n-1) or (st.session_state.direction==-1 and st.session_state.nom_idx==0):
-                st.session_state.direction *= -1
-            st.session_state.nom_idx += st.session_state.direction
-        else:
-            st.session_state.nom_idx = (st.session_state.nom_idx + 1) % n
-        return next_nomination()
-    st.session_state.nominee = pick_auto(teams[st.session_state.nom_idx], pool)
+
+    # 본 경매 → 유찰 재경매 전환 체크
+    _maybe_switch_to_unsold_phase()
+
+    # 남은 풀이 없다면 종료
+    if not st.session_state.remaining:
+        st.session_state.nominee = None
+        return
+
+    # 지명 가능 팀으로 이동(필요 슬롯 있는 팀을 찾음)
+    visited = 0
+    while team_need(teams[st.session_state.nom_idx]) == 0 and visited < n:
+        _advance_nom_turn()
+        visited += 1
+    if visited >= n:
+        # 모든 팀이 꽉 차면 더 이상 지명 안 함
+        st.session_state.nominee = None
+        return
+
+    # CHANGED: 후보 '무작위' 지명 (티어/포지션 가중치 없이)
+    pool = st.session_state.remaining
+    st.session_state.nominee = random.choice(pool)
+
+    # 라운드 상태 초기화
     st.session_state.high_team = None
     st.session_state.high_bid = 0
     st.session_state.passed_round = set()
@@ -203,16 +230,11 @@ def award_current():
     # 예산 차감 & 풀에서 제거
     t["budget"] -= bid
     pool = st.session_state.remaining
-    st.session_state.remaining = [p for p in pool if str(p["ID"]) != str(nm["ID"])]
+    pid = str(nm.get("ID", nm["Name"]))  # CHANGED: ID 없을 때 Name 사용
+    st.session_state.remaining = [p for p in pool if str(p.get("ID", p.get('Name'))) != pid]
 
     # 다음 지명자로 이동
-    n = len(st.session_state.teams)
-    if st.session_state.SNAKE:
-        if (st.session_state.direction==1 and st.session_state.nom_idx==n-1) or (st.session_state.direction==-1 and st.session_state.nom_idx==0):
-            st.session_state.direction *= -1
-        st.session_state.nom_idx += st.session_state.direction
-    else:
-        st.session_state.nom_idx = (st.session_state.nom_idx + 1) % n
+    _advance_nom_turn()
 
     # 라운드 리셋
     st.session_state.nominee = None
@@ -220,20 +242,29 @@ def award_current():
     st.session_state.high_bid = 0
     st.session_state.passed_round = set()
 
+    # 다음 후보 지명
     next_nomination()
 
-def cancel_nomination():
-    n = len(st.session_state.teams)
-    if st.session_state.SNAKE:
-        if (st.session_state.direction==1 and st.session_state.nom_idx==n-1) or (st.session_state.direction==-1 and st.session_state.nom_idx==0):
-            st.session_state.direction *= -1
-        st.session_state.nom_idx += st.session_state.direction
-    else:
-        st.session_state.nom_idx = (st.session_state.nom_idx + 1) % n
+def cancel_nomination(unsold: bool=False):
+    """지명 취소 로직. unsold=True면 유찰 목록으로 이동."""
+    nm = st.session_state.nominee
+    if unsold and nm is not None:
+        # CHANGED: 유찰 목록에 추가하고 pool에서 제거
+        pid = str(nm.get("ID", nm["Name"]))
+        st.session_state.unsold.append(nm)
+        pool = st.session_state.remaining
+        st.session_state.remaining = [p for p in pool if str(p.get("ID", p.get('Name'))) != pid]
+
+    # 다음 지명자
+    _advance_nom_turn()
+
+    # 라운드 리셋
     st.session_state.nominee = None
     st.session_state.high_team = None
     st.session_state.high_bid = 0
     st.session_state.passed_round = set()
+
+    # 다음 후보 지명(필요 시 유찰 단계로 전환)
     next_nomination()
 
 def all_others_passed():
@@ -247,12 +278,12 @@ def everyone_passed_no_bid():
     elig = set(eligible_team_indices())
     return (st.session_state.high_team is None) and (elig == st.session_state.passed_round) and len(elig) > 0
 
-# NEW: 수동 포지션 재배치(빈 슬롯으로 이동)
+# 수동 포지션 재배치(빈 슬롯으로 이동)
 def move_member_to_role(team: dict, player_name: str, dest_role: str) -> bool:
     roles = st.session_state.ROLES
     dest_idx = role_index(dest_role)
     if dest_idx is None: return False
-    if team["slots"][dest_idx] is not None: return False  # 빈 슬롯만 허용(충돌 최소화)
+    if team["slots"][dest_idx] is not None: return False  # 빈 슬롯만 허용
     # 현재 위치 찾기
     cur_idx = None
     for i, nm in enumerate(team["slots"]):
@@ -282,23 +313,16 @@ if st.session_state.get("show_help", True):
         st.markdown("""
 **개요**  
 - CSV에서 참가자 로드 → 팀 수/역할을 선택 후 **드래프트 시작/리셋**으로 초기화  
-- 각 지명 차례마다 추천 후보 자동 제안, 팀은 **입찰/패스**로 참여  
-- 모두 패스면 지명 취소, 한 팀만 남으면 **자동 낙찰**  
+- 각 지명 차례마다 **무작위 후보** 자동 제안, 팀은 **입찰/패스**로 참여  
+- 모두 패스면 **유찰 목록**으로 이동 후 다음 지명자로 진행(본 경매 종료 후 유찰 재경매)  
 - **낙찰 시 배치 역할 선택**(AUTO 또는 특정 역할)  
 - **팀 카드 하단의 ‘포지션 변경’**으로 배정 후에도 빈 슬롯으로 수동 이동 가능
-
-**버튼 설명**  
-- **입찰**: 팀별 최소 금액 이상 입력 후 클릭  
-- **패스**: 이번 선수에 대해 건너뜀 (라운드 내 재입찰 가능)  
-- **낙찰**: 현재 최고 입찰 팀으로 즉시 낙찰(선택한 배치 역할로 배치)  
-- **지명 취소(모두 패스)**: 입찰자 없이 전원 패스일 때  
-- **드래프트 시작/리셋**: CSV + 팀 수/역할 설정 반영하여 초기화
 """)
 
 # 사이드바: 설정 & 데이터 로드
 with st.sidebar:
     st.header("설정")
-    # NEW: 팀 수/역할 목록(콤마)
+    # 팀 수/역할 목록(콤마)
     st.session_state.TEAM_COUNT = st.number_input("팀 수", 2, 20, st.session_state.get("TEAM_COUNT", 6), 1)
     roles_text = st.text_input("역할 목록(콤마로 구분)", st.session_state.get("ROLES_TEXT", DEFAULT_ROLES_TEXT))
     st.session_state.ROLES_TEXT = roles_text
@@ -342,7 +366,7 @@ remaining = st.session_state.remaining
 ROLES = st.session_state.ROLES  # (아래 표시에 사용)
 
 # 상단 지표
-metr = st.columns(4)
+metr = st.columns(5)  # CHANGED: 지표 1개 추가(유찰 대기)
 with metr[0]:
     st.metric("팀 수", len(teams))
 with metr[1]:
@@ -354,17 +378,19 @@ with metr[3]:
     ht = st.session_state.high_team
     hb = st.session_state.high_bid
     st.metric("현재 최고입찰", f"Team{(ht+1) if ht is not None else '-'} / {hb}")
+with metr[4]:
+    st.metric("유찰 대기", len(st.session_state.get("unsold", [])))
 
 # 현재 지명자/후보
 nominator = st.session_state.nom_idx + 1
-st.subheader(f"현재 지명: Team{nominator}")
+st.subheader(f"현재 지명: Team{nominator} ({'본 경매' if st.session_state.phase=='main' else '유찰 재경매'})")
 nominee = st.session_state.nominee
 if nominee:
-    st.success(f"지명 후보: [{nominee['ID']}] {nominee['Name']} | {nominee['Tier']} | {nominee['Primary']}/{nominee['Secondary']}")
+    st.success(f"지명 후보: [{nominee.get('ID','?')}] {nominee['Name']} | {nominee['Tier']} | {nominee['Primary']}/{nominee['Secondary']}")
 else:
-    st.warning("지명 후보가 없습니다. (모든 팀 완성 or 풀 소진)")
+    st.warning("지명 후보가 없습니다. (모든 팀 완성 또는 남은 풀 없음)")
 
-# 팀 보드 + 입찰/패스 + 배치 역할 선택 + (NEW) 수동 포지션 변경
+# 팀 보드 + 입찰/패스 + 배치 역할 선택 + 수동 포지션 변경
 st.divider()
 st.subheader("팀 현황 / 입찰")
 grid_cols = st.columns(len(teams))
@@ -376,12 +402,10 @@ for i, c in enumerate(grid_cols):
         slot_df = pd.DataFrame({"Role": ROLES, "Player": [s if s else "-" for s in t["slots"]]})
         st.table(slot_df)
 
-        # (NEW) 수동 포지션 변경 UI: 멤버→빈 슬롯
+        # 수동 포지션 변경 UI: 멤버→빈 슬롯
         with st.expander("포지션 변경(빈 슬롯으로 이동)", expanded=False):
-            # 팀 내 멤버 이름 목록
-            members = [m["Name"] for m in t["members"] if m]  # None 캡틴 안전
+            members = [m["Name"] for m in t["members"] if m]
             move_player = st.selectbox("멤버 선택", ["선택"] + members, key=f"move_player_{i}")
-            # 빈 슬롯만 선택지로
             empty_roles = [ROLES[idx] for idx, v in enumerate(t["slots"]) if v is None]
             dest_role = st.selectbox("이동할 역할(빈 슬롯)", ["선택"] + empty_roles, key=f"dest_role_{i}")
             if st.button("포지션 변경", key=f"btn_move_{i}",
@@ -430,9 +454,11 @@ for i, c in enumerate(grid_cols):
 if nominee and st.session_state.high_team is not None and all_others_passed():
     st.success(f"모두 패스: {nominee['Name']} → Team{st.session_state.high_team+1} 에 자동 낙찰({st.session_state.high_bid})")
     award_current()
+    st.rerun()  # CHANGED: 즉시 다음 화면으로 반영
 elif nominee and everyone_passed_no_bid():
-    st.info("모두 패스(입찰 없음) → 지명 취소 후 다음 지명자로 이동합니다.")
-    cancel_nomination()
+    st.info("모두 패스(입찰 없음) → 지명 취소 후 **유찰 목록**으로 이동, 다음 지명자로 진행합니다.")
+    cancel_nomination(unsold=True)  # CHANGED: 유찰 처리
+    st.rerun()  # CHANGED: 즉시 다음 화면으로 반영
 
 # 하단 컨트롤
 st.divider()
@@ -441,12 +467,18 @@ with colA:
     if st.button("낙찰", type="primary",
                  disabled=st.session_state.high_team is None or nominee is None):
         award_current()
+        st.rerun()  # CHANGED: 즉시 반영
 with colB:
     if st.button("지명 취소(모두 패스)"):
-        cancel_nomination()
+        if st.session_state.high_team is None and nominee is not None:
+            cancel_nomination(unsold=True)  # CHANGED: 유찰 처리
+            st.rerun()
+        else:
+            st.warning("현재 입찰자가 있어 지명 취소가 불가합니다. '낙찰'을 사용하세요.")
 with colC:
-    if st.button("다음 지명(자동 추천)", disabled=len(remaining)==0):
+    if st.button("다음 지명(무작위)", disabled=len(remaining)==0):
         next_nomination()
+        st.rerun()
 with colD:
     elig = eligible_team_indices()
     if st.session_state.passed_round:
@@ -464,10 +496,21 @@ if remaining:
 else:
     st.write("남은 선수가 없습니다.")
 
+# (옵션) 유찰 대기 목록 표시
+if st.session_state.get("unsold"):
+    st.subheader("유찰 목록(재경매 대기)")
+    udf = pd.DataFrame(st.session_state.unsold)[["ID","Name","Tier","Primary","Secondary"]]
+    st.dataframe(udf, use_container_width=True, height=200)
+
 # 종료 안내
 if all(team_need(t)==0 for t in teams):
-    st.success("✅ 모든 팀 완성! 상단 지표/팀 보드에서 최종 결과를 확인하세요.")
+    st.success("✅ 모든 팀 완성! 상단 지표/팀 보드에서 최종 결과를 확인하세요. (유찰 재경매가 남아있다면 자동 전환됩니다)")
 
 # 하단 저작권
 st.markdown("---")
 st.caption("Copyright 2025 김원섭 (@couldblamemeforeveryth)\n\n- 제작자 1차 배포 외 무단 배포 금지")
+'''
+with open("/mnt/data/app_updated.py", "w", encoding="utf-8") as f:
+    f.write(updated_code)
+
+"/mnt/data/app_updated.py"
